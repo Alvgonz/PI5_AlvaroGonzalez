@@ -1839,8 +1839,8 @@ el proyecto integrador.
 | V1.1.0 | Implementación de ingeniería de características. | Completado |
 | V1.2.0 | Entrenamiento, selección y evaluación de modelos. | Completado |
 | V1.2.1 | Segundo avance certificado. | Certificado |
-| V1.3.0 | Implementación del sistema de monitoreo y documentación. | En desarrollo |
-| V1.3.1 | Tercer avance certificado. | Pendiente |
+| V1.3.0 | Implementación del sistema de monitoreo y documentación. | Completado |
+| V1.3.1 | Tercer avance certificado. | Certificado |
 | V1.4.0 | Implementación de la API y contenerización. | Planificado |
 | V1.4.1 | Cuarto avance certificado. | Planificado |
 
