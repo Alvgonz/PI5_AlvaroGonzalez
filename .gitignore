@@ -14,3 +14,9 @@ __pycache__/
 
 # Variables de entorno
 .env
+
+# Log generado por streamlit
+monitoring_log.csv
+
+# Herramientas locales de desarrollo
+.agents/
