@@ -2765,8 +2765,9 @@ Las etiquetas se utilizan para identificar estados específicos del repositorio 
 | V1.2.1 | Segundo avance certificado. | Certificado |
 | V1.3.0 | Implementación del sistema de monitoreo y documentación. | Completado |
 | V1.3.1 | Tercer avance certificado. | Certificado |
-| V1.4.0 | Serialización del modelo, implementación de la API REST, integración con el sistema de monitoreo y contenerización mediante Docker. | Implementado, pendiente de publicación |
+| V1.4.0 | Serialización del modelo, implementación de la API REST, integración con el sistema de monitoreo y contenerización mediante Docker. | Completado |
 | V1.4.1 | Cuarto avance y versión final certificada del proyecto integrador. | Pendiente de certificación |
+
 
 La versión V1.4.0 incorpora los componentes necesarios para el despliegue integrado de la solución, completando las funcionalidades establecidas para el cuarto avance.
 
