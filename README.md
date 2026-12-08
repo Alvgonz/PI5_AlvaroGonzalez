@@ -2729,7 +2729,7 @@ El flujo de trabajo utilizado durante el desarrollo del proyecto es:
 2. Validación funcional de los cambios.
 3. Registro de cambios mediante commits.
 4. Creación de etiquetas de versionamiento.
-5. Integración de developer en certification mediante Pull Requests.
+5. Integración de developer en certification mediante Git merge.
 6. Validación de los cambios en certification.
 7. Integración de certification en main mediante Pull Requests.
 8. Creación de la etiqueta correspondiente a la versión certificada.
@@ -2766,12 +2766,12 @@ Las etiquetas se utilizan para identificar estados específicos del repositorio 
 | V1.3.0 | Implementación del sistema de monitoreo y documentación. | Completado |
 | V1.3.1 | Tercer avance certificado. | Certificado |
 | V1.4.0 | Serialización del modelo, implementación de la API REST, integración con el sistema de monitoreo y contenerización mediante Docker. | Completado |
-| V1.4.1 | Cuarto avance y versión final certificada del proyecto integrador. | Pendiente de certificación |
+| V1.4.1 | Cuarto avance y versión final certificada del proyecto integrador. | Certificado |
 
 
 La versión V1.4.0 incorpora los componentes necesarios para el despliegue integrado de la solución, completando las funcionalidades establecidas para el cuarto avance.
 
-La versión V1.4.1 corresponderá a la consolidación y certificación final del proyecto integrador.
+La versión V1.4.1 corresponde a la consolidación y certificación final del proyecto integrador.
 
 ### 15.5. Trazabilidad y reproducibilidad
 
