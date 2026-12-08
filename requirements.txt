@@ -8,3 +8,8 @@ seaborn==0.13.2
 plotly==7.2.0
 streamlit==1.68.0
 ipykernel==7.4.0
+joblib==1.6.0
+fastapi==0.165.2
+uvicorn==0.55.0
+requests==2.34.2
+pydantic==2.14.4

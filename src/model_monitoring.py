@@ -14,7 +14,9 @@ from src.ft_engineering import (
     CATEGORICAL_FEATURES
 )
 
-from src.model_training import train_and_select_model
+import os
+import json
+import requests
 
 # ================================
 # 1. Configuración
@@ -26,6 +28,13 @@ st.set_page_config(
 )
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
+
+API_URL = os.getenv(
+    "API_URL",
+    "http://127.0.0.1:8000"
+).rstrip("/")
+
+API_TIMEOUT = 30
 
 MONITOR_LOG = ROOT_DIR / "monitoring_log.csv"
 
@@ -71,20 +80,40 @@ def load_data():
     return X_train, X_test, y_train, y_test
 
 
-@st.cache_resource
-def load_model(X_train, y_train):
-    """Entrena y recupera el mejor modelo."""
+@st.cache_data(ttl=60)
+def load_model_info():
+    """Recupera la información del modelo desplegado."""
 
-    best_model, best_model_name, results_df = (
-        train_and_select_model(X_train, y_train)
+    response = requests.get(
+        f"{API_URL}/model/metrics",
+        timeout=API_TIMEOUT
     )
 
-    return best_model, best_model_name, results_df
+    response.raise_for_status()
+
+    data = response.json()
+
+    return (
+        data["model_name"],
+        pd.DataFrame(data["cv_results"])
+    )
 
 
 X_ref, X_new, y_ref, y_new = load_data()
 
-model, model_name, results_df = load_model(X_ref, y_ref)
+try:
+    model_name, results_df = load_model_info()
+
+except requests.exceptions.RequestException as error:
+
+    st.error(
+        "No fue posible establecer conexión "
+        "con la API de predicción."
+    )
+
+    st.caption(str(error))
+
+    st.stop()
 
 # ================================
 # 3. Interfaz de Streamlit
@@ -150,14 +179,32 @@ def simulate_drift(data, scenario):
 
     return data
 
-def get_predictions(model, X_batch):
-    """Genera predicciones y probabilidades de incumplimiento."""
+def get_predictions(X_batch):
+    """Obtiene predicciones mediante la API."""
 
-    predictions = model.predict(X_batch)
+    records = json.loads(
+        X_batch.to_json(orient="records")
+    )
 
-    class_index = np.where(model.classes_ == 0)[0][0]
+    response = requests.post(
+        f"{API_URL}/predict",
+        json={"records": records},
+        timeout=API_TIMEOUT
+    )
 
-    probabilities = model.predict_proba(X_batch)[:, class_index]
+    response.raise_for_status()
+
+    results = response.json()["predictions"]
+
+    predictions = np.array([
+        record["prediction"]
+        for record in results
+    ])
+
+    probabilities = np.array([
+        record["probability_default"]
+        for record in results
+    ])
 
     return predictions, probabilities
 
@@ -173,7 +220,7 @@ def log_predictions(X_batch, predictions, probabilities):
     log_df.to_csv(
         MONITOR_LOG,
         mode="a",
-        header=not MONITOR_LOG.exists(),
+        header=not MONITOR_LOG.exists() or MONITOR_LOG.stat().st_size == 0,
         index=False
     )
 
@@ -208,10 +255,21 @@ def run_monitoring_cycle():
     X_batch = sample_data(X_new, sample_size)
     X_batch = simulate_drift(X_batch, scenario)
 
-    predictions, probabilities = get_predictions(
-        model,
-        X_batch
-    )
+    try:
+        predictions, probabilities = get_predictions(
+            X_batch
+        )
+
+    except requests.exceptions.RequestException as error:
+
+        st.error(
+            "No fue posible obtener las predicciones "
+            "desde la API."
+        )
+
+        st.caption(str(error))
+
+        return None
 
     log_predictions(
         X_batch,
@@ -270,11 +328,12 @@ def monitoring_scheduler():
 
         records = run_monitoring_cycle()
 
-        st.session_state["last_monitoring"] = now
-        st.session_state["last_records"] = records
+        if records is not None:
 
-        st.rerun(scope="app")
+            st.session_state["last_monitoring"] = now
+            st.session_state["last_records"] = records
 
+            st.rerun(scope="app")
 
 monitoring_scheduler()
 
@@ -843,7 +902,7 @@ def plot_distribution(
 # 7. Visualización y análisis de resultados
 # ================================
 
-if MONITOR_LOG.exists():
+if MONITOR_LOG.exists() and MONITOR_LOG.stat().st_size > 0:
 
     logged_data = pd.read_csv(MONITOR_LOG)
 

@@ -1,3 +1,5 @@
+import joblib
+from pathlib import Path
 import numpy as np
 import pandas as pd
 
@@ -34,6 +36,9 @@ from src.ft_engineering import (
 
 
 N_SPLITS = 10
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+MODEL_PATH = ROOT_DIR / "model.joblib"
 
 def build_models():
     """Define los modelos candidatos para el entrenamiento."""
@@ -167,6 +172,19 @@ SCORING_METRICS = {
     "roc_auc": "roc_auc"
 }
 
+def save_model(model, model_name, results_df):
+    """Serializa el modelo y sus metadatos."""
+
+    artifact = {
+        "model": model,
+        "model_name": model_name,
+        "cv_results": results_df
+    }
+
+    joblib.dump(artifact, MODEL_PATH)
+
+    print(f"\nModelo guardado en: {MODEL_PATH}")
+
 if __name__ == "__main__":
 
     X_train, X_test, y_train, y_test = prepare_data()
@@ -180,3 +198,9 @@ if __name__ == "__main__":
     print(results_df.round(4).to_string(index=False))
 
     print(f"\nMejor modelo: {best_model_name}")
+
+    save_model(
+        best_model,
+        best_model_name,
+        results_df
+    )

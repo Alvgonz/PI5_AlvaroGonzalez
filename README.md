@@ -634,6 +634,31 @@ al incumplimiento del pago oportuno.
 | model_evaluation.py | plot_roc_curve() | Generar la curva ROC. |
 | model_evaluation.py | build_evaluation_summary() | Comparar los resultados de validación cruzada y prueba. |
 
+### 6.9. Serialización del modelo
+
+Durante la etapa de despliegue se incorpora la función `save_model()` en el archivo `src/model_training.py`, con el objetivo de almacenar el modelo entrenado y sus metadatos mediante Joblib.
+
+El artefacto generado se almacena en el archivo `model.joblib`, ubicado en la raíz del proyecto.
+
+El archivo contiene un diccionario compuesto por los siguientes elementos:
+
+| Elemento | Descripción |
+|---|---|
+| model | Pipeline completo de preprocesamiento y clasificación previamente entrenado. |
+| model_name | Nombre del algoritmo seleccionado mediante validación cruzada. |
+| cv_results | DataFrame con los resultados de validación cruzada de los modelos candidatos. |
+
+La serialización del pipeline completo permite conservar los parámetros aprendidos durante el entrenamiento, incluyendo las transformaciones de preprocesamiento y los parámetros del clasificador.
+
+Para generar el artefacto se ejecuta desde la raíz del proyecto:
+
+```bash
+python -m src.model_training
+```
+
+Este comando realiza la preparación de los datos, la comparación de los modelos candidatos, la selección del modelo con mayor ROC-AUC promedio, su entrenamiento final y su posterior serialización.
+
+La persistencia del modelo permite separar los procesos de entrenamiento e inferencia, evitando la necesidad de entrenar nuevamente el modelo cada vez que se inicia la API o la aplicación de monitoreo.
 
 ## 7. Selección del modelo final
 
@@ -867,16 +892,33 @@ monitoreo, sin reemplazo dentro de cada lote.
 El tamaño de muestra es configurable, con un valor
 predeterminado de 200 observaciones.
 
-Para cada observación, la función `get_predictions()`
-genera:
+Durante la etapa de despliegue se modifica el
+proceso de generación de predicciones para
+incorporar una arquitectura basada en servicios.
+
+La función `get_predictions()` envía las observaciones
+del lote de monitoreo a la API mediante una
+solicitud HTTP POST al endpoint `/predict`.
+
+Para cada observación, la API retorna:
 
 - La clase predicha por el modelo.
 - La probabilidad estimada de pertenecer a la clase 0,
   correspondiente al no pago a tiempo.
 
 La generación de predicciones utiliza el pipeline
-completo del modelo seleccionado, incluyendo las
-transformaciones de preprocesamiento.
+completo del modelo seleccionado, previamente
+entrenado, serializado y cargado por la API.
+
+Esta arquitectura permite separar las responsabilidades
+de inferencia y monitoreo, evitando la necesidad
+de entrenar nuevamente el modelo durante la
+inicialización de la aplicación de Streamlit.
+
+Los resultados obtenidos mediante la API se
+utilizan posteriormente para el registro de
+predicciones, el cálculo de las métricas de
+Data Drift y la visualización de resultados.
 
 ### 8.3. Registro de predicciones
 
@@ -899,6 +941,20 @@ entre diferentes ejecuciones de la aplicación.
 
 El timestamp permite identificar y agrupar las
 observaciones correspondientes a cada lote.
+
+Durante la contenerización de la solución se
+incorpora un mecanismo de persistencia mediante
+un bind mount de Docker.
+
+Este mecanismo permite almacenar el registro de
+monitoreo en el sistema de archivos del equipo
+anfitrión, evitando la pérdida del historial
+cuando los contenedores son eliminados o recreados.
+
+El archivo de monitoreo se mantiene independiente
+de la imagen Docker y del código fuente versionado,
+permitiendo conservar los registros generados
+durante diferentes ejecuciones del sistema.
 
 ### 8.4. Escenarios de simulación
 
@@ -1456,47 +1512,560 @@ monitoreo y la evaluación del modelo.
 
 ### 9.10. Gestión de recursos
 
-Para reducir la ejecución repetitiva de procesos
-costosos se utilizan los mecanismos de caché
-proporcionados por Streamlit.
+Para reducir la ejecución repetitiva de procesos se utiliza el mecanismo de caché proporcionado por Streamlit mediante el decorador `st.cache_data`.
 
-| Decorador | Función |
-|---|---|
-| st.cache_data | Almacenar los conjuntos de datos preparados. |
-| st.cache_resource | Almacenar el pipeline entrenado y los resultados de selección del modelo. |
+| Función | Configuración | Responsabilidad |
+|---|---|---|
+| load_data() | st.cache_data | Almacenar los conjuntos de datos de referencia y monitoreo. |
+| load_model_info() | st.cache_data(ttl=60) | Almacenar temporalmente la información y las métricas del modelo desplegado. |
 
-El modelo se entrena y selecciona durante la
-carga inicial cuando no existe un recurso
-disponible en caché.
+La información del modelo se obtiene mediante una solicitud HTTP GET al endpoint `/model/metrics`.
 
-Esto permite reutilizar el modelo durante los
-diferentes ciclos de monitoreo sin repetir
-innecesariamente el entrenamiento.
+Se establece un tiempo de vida de 60 segundos para la caché de esta información.
+
+A diferencia de la versión anterior, la aplicación de monitoreo no realiza el entrenamiento ni mantiene una instancia local del modelo predictivo.
+
+La responsabilidad de cargar el modelo y generar las predicciones corresponde exclusivamente a la API.
+
+Esta separación permite reducir las responsabilidades de la aplicación de monitoreo y establecer una arquitectura modular basada en servicios.
 
 ### 9.11. Ejecución de la aplicación
 
-Desde la raíz del repositorio y con el entorno
-virtual activado, ejecutar:
+Para ejecutar la aplicación de monitoreo de forma local es necesario iniciar previamente la API de predicción.
+
+Desde la raíz del repositorio y con el entorno virtual activado, ejecutar en una primera terminal:
+
+```bash
+python -m uvicorn src.model_deploy:app --host 127.0.0.1 --port 8000
+```
+
+Posteriormente, en una segunda terminal, ejecutar:
 
 ```bash
 python -m streamlit run src/model_monitoring.py
 ```
 
-La aplicación estará disponible localmente en:
+La aplicación estará disponible en:
 
 http://localhost:8501
 
-Si no existen registros previos de monitoreo,
-la aplicación solicitará generar un lote de
-predicciones o activar el monitoreo automático
-para comenzar el análisis.
+La ejecución conjunta de ambos servicios también puede realizarse mediante Docker Compose, como se describe en la sección de contenerización del proyecto.
+
+Si no existen registros previos de monitoreo, la aplicación solicitará generar un lote de predicciones o activar el monitoreo automático para comenzar el análisis.
+
+### 9.12. Comunicación con la API
+
+La comunicación entre la aplicación de monitoreo y el servicio de predicción se implementa mediante la biblioteca Requests.
+
+La dirección de la API se configura mediante la variable de entorno `API_URL`.
+
+| Entorno | Dirección de la API |
+|---|---|
+| Ejecución local | http://127.0.0.1:8000 |
+| Docker Compose | http://api:8000 |
+
+Cuando la variable de entorno no se encuentra definida, se utiliza la dirección local como valor predeterminado.
+
+Las solicitudes HTTP utilizan un tiempo máximo de espera configurado en 30 segundos.
+
+La aplicación utiliza los siguientes endpoints:
+
+| Método | Endpoint | Propósito |
+|---|---|---|
+| GET | /model/metrics | Recuperar el nombre del modelo y los resultados de validación cruzada. |
+| POST | /predict | Generar predicciones para los lotes de monitoreo. |
+
+Los datos de cada lote se convierten al formato JSON antes de ser enviados a la API.
+
+Las respuestas se procesan para obtener las clases predichas y las probabilidades estimadas de no pago a tiempo.
+
+### 9.13. Gestión de errores
+
+La aplicación incorpora mecanismos de gestión de excepciones relacionadas con la comunicación HTTP.
+
+Cuando no es posible recuperar la información del modelo durante la inicialización, se presenta un mensaje de error y se detiene la ejecución de la aplicación mediante `st.stop()`.
+
+Cuando ocurre un error durante una solicitud de predicción, se informa al usuario y se interrumpe el ciclo de monitoreo correspondiente.
+
+En este caso, no se incorporan nuevos registros al historial de predicciones.
+
+Adicionalmente, se verifica tanto la existencia como el tamaño del archivo `monitoring_log.csv` antes de realizar su lectura.
+
+Durante la escritura se generan los encabezados del archivo cuando este no existe o se encuentra vacío.
+
+Este comportamiento permite inicializar correctamente el sistema de monitoreo en instalaciones nuevas y conservar los registros existentes durante ejecuciones posteriores.
 
 
-## 10. Estructura del repositorio
+## 10. Despliegue del modelo mediante FastAPI
 
-El proyecto mantiene una estructura modular que
-permite separar las diferentes etapas del ciclo
-de vida del modelo de Machine Learning.
+Durante el cuarto avance del proyecto se implementa una API REST mediante FastAPI, con el objetivo de disponibilizar el modelo predictivo como un servicio independiente.
+
+La implementación se encuentra en el archivo `src/model_deploy.py`.
+
+Esta arquitectura permite que diferentes aplicaciones puedan consumir las predicciones del modelo mediante solicitudes HTTP, sin necesidad de acceder directamente al pipeline entrenado ni ejecutar nuevamente el proceso de entrenamiento.
+
+### 10.1. Configuración del servicio
+
+| Parámetro | Configuración |
+|---|---|
+| Nombre | Credit Risk Prediction API |
+| Versión | 1.4.0 |
+| Framework | FastAPI |
+| Servidor ASGI | Uvicorn |
+| Puerto | 8000 |
+| Formato de intercambio | JSON |
+| Artefacto del modelo | model.joblib |
+
+### 10.2. Ciclo de vida de la aplicación
+
+La carga del modelo se implementa mediante el mecanismo `lifespan` de FastAPI y el decorador `asynccontextmanager`.
+
+Durante la inicialización de la aplicación se realiza la deserialización del archivo `model.joblib` mediante Joblib.
+
+Los siguientes elementos se almacenan en el estado de la aplicación mediante `app.state`:
+
+- Pipeline entrenado.
+- Nombre del modelo seleccionado.
+- Resultados de validación cruzada.
+
+El modelo permanece disponible en memoria durante la ejecución del servicio, evitando realizar operaciones de deserialización para cada solicitud de predicción.
+
+Al finalizar la ejecución de la aplicación se elimina la referencia al modelo almacenada en el estado del servicio.
+
+### 10.3. Validación de datos
+
+La validación de los datos de entrada y la definición de los esquemas de respuesta se implementan mediante Pydantic.
+
+Se definen cuatro clases principales:
+
+| Clase | Responsabilidad |
+|---|---|
+| CreditRecord | Definir las 19 variables predictoras de una observación. |
+| PredictionRequest | Validar las solicitudes de predicción individuales o por lotes. |
+| PredictionResult | Definir el resultado de predicción de una observación. |
+| PredictionResponse | Definir la estructura de respuesta de la API. |
+
+El esquema CreditRecord establece los tipos de datos correspondientes a cada variable predictora.
+
+Se utilizan las siguientes configuraciones:
+
+- `extra="forbid"`: impide recibir campos adicionales que no formen parte del esquema definido.
+- `allow_inf_nan=False`: impide recibir valores numéricos no finitos.
+- Se permite el uso de valores nulos en las variables definidas como anulables.
+
+Las solicitudes deben incluir las 19 variables predictoras, incluso cuando alguna de ellas admita un valor nulo.
+
+El esquema PredictionRequest establece un tamaño mínimo de una observación y un máximo de 1000 observaciones por solicitud.
+
+Esto permite utilizar el mismo endpoint tanto para predicciones individuales como para predicciones por lotes.
+
+### 10.4. Endpoints implementados
+
+| Método | Endpoint | Descripción |
+|---|---|---|
+| GET | / | Información general y versión de la API. |
+| GET | /health | Verificación del estado del servicio y de la carga del modelo. |
+| GET | /model/info | Información del modelo, variables predictoras y clases. |
+| GET | /model/metrics | Resultados de validación cruzada de los modelos candidatos. |
+| POST | /predict | Generación de predicciones individuales o por lotes. |
+
+#### GET /
+
+Retorna el nombre del servicio, su versión y la ruta de acceso a la documentación interactiva.
+
+#### GET /health
+
+Permite verificar la disponibilidad del servicio y comprobar si el modelo se encuentra cargado en memoria.
+
+Ejemplo de respuesta:
+
+```json
+{
+  "status": "ok",
+  "model_loaded": true
+}
+```
+
+Este endpoint también se utiliza durante la contenerización para verificar la disponibilidad de la API.
+
+#### GET /model/info
+
+Retorna información relacionada con el modelo desplegado:
+
+- Nombre del modelo seleccionado.
+- Lista de variables predictoras.
+- Número de variables predictoras.
+- Clases del modelo.
+- Nombre de la variable objetivo.
+
+#### GET /model/metrics
+
+Retorna el nombre del modelo seleccionado y los resultados de validación cruzada de los modelos candidatos.
+
+Las métricas almacenadas originalmente en un DataFrame se convierten en una lista de registros compatible con el formato JSON.
+
+Este endpoint permite recuperar los resultados del entrenamiento sin necesidad de ejecutar nuevamente la validación cruzada.
+
+#### POST /predict
+
+Recibe una lista de observaciones mediante el esquema PredictionRequest y retorna las predicciones generadas por el pipeline entrenado.
+
+La respuesta contiene:
+
+| Campo | Descripción |
+|---|---|
+| model_name | Nombre del modelo utilizado. |
+| n_records | Cantidad de observaciones procesadas. |
+| predictions | Lista de resultados individuales. |
+
+Cada resultado individual contiene:
+
+| Campo | Descripción |
+|---|---|
+| prediction | Clase predicha por el modelo. |
+| probability_default | Probabilidad estimada de no pago a tiempo. |
+| probability_payment | Probabilidad estimada de pago a tiempo. |
+
+### 10.5. Pipeline de inferencia
+
+El proceso de generación de predicciones se realiza mediante las siguientes etapas:
+
+1. Recepción de la solicitud HTTP.
+2. Validación de los registros mediante Pydantic.
+3. Conversión de los registros a un DataFrame de pandas.
+4. Organización de las columnas según las variables predictoras definidas durante la ingeniería de características.
+5. Normalización de los valores nulos mediante NumPy.
+6. Aplicación del pipeline entrenado mediante el método `predict()`.
+7. Generación de probabilidades mediante el método `predict_proba()`.
+8. Construcción y retorno de la respuesta en formato JSON.
+
+Las posiciones correspondientes a las probabilidades de cada clase se identifican mediante el atributo `classes_` del modelo.
+
+De esta manera se garantiza la correcta asociación de las probabilidades con las clases:
+
+- Clase 0: no pago a tiempo.
+- Clase 1: pago a tiempo.
+
+El pipeline conserva las transformaciones aprendidas durante el entrenamiento, garantizando la aplicación consistente del preprocesamiento durante la inferencia.
+
+### 10.6. Ejemplo de solicitud de predicción
+
+La siguiente solicitud representa un ejemplo ilustrativo de predicción individual:
+
+```json
+{
+  "records": [
+    {
+      "capital_prestado": 2000000,
+      "plazo_meses": 12,
+      "edad_cliente": 35,
+      "salario_cliente": 3000000,
+      "total_otros_prestamos": 1000000,
+      "cuota_pactada": 200000,
+      "puntaje_datacredito": 780,
+      "cant_creditosvigentes": 3,
+      "huella_consulta": 4,
+      "saldo_mora": 0,
+      "saldo_total": 500000,
+      "saldo_principal": 450000,
+      "creditos_sectorFinanciero": 2,
+      "creditos_sectorCooperativo": 0,
+      "creditos_sectorReal": 1,
+      "promedio_ingresos_datacredito": 2500000,
+      "tipo_credito": 4,
+      "tipo_laboral": "Empleado",
+      "tendencia_ingresos": "Creciente"
+    }
+  ]
+}
+```
+
+Para realizar predicciones por lotes se incorporan observaciones adicionales dentro de la lista `records`.
+
+### 10.7. Documentación interactiva
+
+FastAPI genera automáticamente la documentación de la API a partir de los endpoints y esquemas definidos.
+
+Se encuentran disponibles las siguientes interfaces:
+
+| Recurso | Dirección |
+|---|---|
+| Swagger UI | http://localhost:8000/docs |
+| ReDoc | http://localhost:8000/redoc |
+| Especificación OpenAPI | http://localhost:8000/openapi.json |
+
+Swagger UI permite consultar los endpoints, revisar los esquemas de entrada y salida y realizar solicitudes directamente desde el navegador.
+
+### 10.8. Limitaciones del servicio
+
+La API implementada constituye una primera versión funcional del servicio de inferencia.
+
+Entre sus principales limitaciones se encuentran:
+
+- No se implementan mecanismos de autenticación ni autorización.
+- No se incorpora limitación de frecuencia de solicitudes.
+- La validación de entrada se concentra en los tipos de datos, campos requeridos y tamaño de los lotes.
+- No se implementan todas las reglas de validación de negocio sobre los valores recibidos.
+- No se realiza reentrenamiento automático.
+- No se implementa un registro centralizado de versiones del modelo.
+- Las probabilidades estimadas no han sido sometidas a un proceso adicional de calibración.
+
+Estas funcionalidades podrán incorporarse en futuras versiones orientadas a un entorno de producción real.
+
+
+## 11. Contenerización y Docker Compose
+
+Con el objetivo de facilitar el despliegue y la reproducibilidad de la solución, se incorpora Docker como herramienta de contenerización y Docker Compose para la administración conjunta de los servicios.
+
+La implementación permite ejecutar la API de predicción y la aplicación de monitoreo en contenedores independientes, utilizando una imagen Docker compartida.
+
+### 11.1. Imagen Docker
+
+La construcción de la imagen se define mediante el archivo `Dockerfile`, ubicado en la raíz del proyecto.
+
+| Parámetro | Configuración |
+|---|---|
+| Imagen base | python:3.14.5-slim |
+| Directorio de trabajo | /app |
+| Imagen del proyecto | pi5-credit-model:1.4.0 |
+| Puerto de la API | 8000 |
+| Puerto de monitoreo | 8501 |
+
+El proceso de construcción comprende las siguientes etapas:
+
+1. Utilización de una imagen base de Python.
+2. Configuración del directorio de trabajo.
+3. Definición de variables de entorno de Python.
+4. Copia del archivo requirements.txt.
+5. Instalación de las dependencias del proyecto.
+6. Copia del código fuente y los archivos necesarios.
+7. Declaración de los puertos utilizados.
+8. Definición del comando de ejecución predeterminado.
+
+Se configuran las siguientes variables de entorno:
+
+| Variable | Valor | Propósito |
+|---|---|---|
+| PYTHONDONTWRITEBYTECODE | 1 | Evitar la generación de archivos de bytecode de Python. |
+| PYTHONUNBUFFERED | 1 | Facilitar la visualización inmediata de los registros de ejecución. |
+
+Las dependencias se instalan mediante pip utilizando las versiones especificadas en requirements.txt.
+
+El comando predeterminado de la imagen inicia la API mediante Uvicorn.
+
+### 11.2. Exclusión de archivos
+
+Se incorpora el archivo `.dockerignore` para excluir archivos y directorios innecesarios del contexto de construcción de Docker.
+
+Entre los elementos excluidos se encuentran:
+
+- Entornos virtuales locales.
+- Directorio de control de versiones de Git.
+- Archivos temporales de Python.
+- Cachés y checkpoints de Jupyter.
+- Archivos de configuración local.
+- Registros históricos de monitoreo.
+
+El archivo `monitoring_log.csv` se excluye de la imagen Docker debido a que su persistencia se gestiona de forma independiente.
+
+Esta configuración permite reducir el contexto de construcción y evitar la incorporación de archivos generados durante ejecuciones anteriores.
+
+### 11.3. Servicios de Docker Compose
+
+La configuración de los servicios se establece mediante el archivo `compose.yaml`.
+
+Se definen dos servicios:
+
+| Servicio | Contenedor | Responsabilidad | Puerto |
+|---|---|---|---|
+| api | pi5-api | Carga del modelo y generación de predicciones. | 8000 |
+| monitoring | pi5-monitoring | Monitoreo, detección de Data Drift y visualización. | 8501 |
+
+Ambos servicios utilizan la imagen `pi5-credit-model:1.4.0`.
+
+El servicio api define el proceso de construcción de la imagen mediante el Dockerfile.
+
+El servicio monitoring reutiliza la misma imagen, reemplazando el comando predeterminado por la ejecución de la aplicación de Streamlit.
+
+### 11.4. Comunicación entre servicios
+
+Docker Compose crea automáticamente una red interna para permitir la comunicación entre los contenedores.
+
+La aplicación de monitoreo utiliza el nombre del servicio api como nombre de host dentro de esta red.
+
+Para ello se configura la siguiente variable de entorno:
+
+```yaml
+environment:
+  API_URL: http://api:8000
+```
+
+Esta configuración permite establecer la comunicación entre los servicios sin depender de direcciones IP internas específicas.
+
+Los puertos de ambos contenedores se publican exclusivamente sobre la interfaz local del equipo anfitrión.
+
+| Servicio | Dirección de acceso |
+|---|---|
+| API | http://127.0.0.1:8000 |
+| Streamlit | http://127.0.0.1:8501 |
+
+La publicación de puertos sobre la dirección 127.0.0.1 evita su exposición directa a otras interfaces de red del equipo anfitrión.
+
+### 11.5. Verificación de disponibilidad
+
+Se incorpora un mecanismo de verificación de disponibilidad mediante la configuración `healthcheck` de Docker Compose.
+
+El mecanismo realiza solicitudes HTTP al endpoint `/health` utilizando la biblioteca estándar de Python.
+
+| Parámetro | Configuración |
+|---|---|
+| Endpoint | /health |
+| Intervalo | 10 segundos |
+| Tiempo máximo de espera | 5 segundos |
+| Número de reintentos | 5 |
+| Periodo inicial | 30 segundos |
+
+La comprobación verifica que el endpoint pueda responder satisfactoriamente a la solicitud HTTP.
+
+Adicionalmente, el servicio monitoring establece una dependencia respecto al servicio api mediante la condición `service_healthy`.
+
+Esto permite iniciar la aplicación de monitoreo una vez que la API ha superado la verificación de disponibilidad.
+
+### 11.6. Persistencia del historial de monitoreo
+
+Los contenedores Docker pueden eliminarse y recrearse durante los procesos de despliegue.
+
+Para evitar la pérdida del historial de predicciones se implementa un bind mount entre el sistema de archivos del equipo anfitrión y el contenedor de monitoreo.
+
+| Ubicación | Ruta |
+|---|---|
+| Equipo anfitrión | ./monitoring_log.csv |
+| Contenedor | /app/monitoring_log.csv |
+
+La configuración utiliza el siguiente montaje:
+
+```yaml
+volumes:
+  - type: bind
+    source: ./monitoring_log.csv
+    target: /app/monitoring_log.csv
+    bind:
+      create_host_path: false
+```
+
+La opción `create_host_path: false` evita que Docker cree automáticamente la ruta de origen cuando esta no existe.
+
+Por lo tanto, antes de iniciar los servicios por primera vez es necesario crear el archivo mediante:
+
+```bash
+touch monitoring_log.csv
+```
+
+Cuando el archivo se encuentra vacío, la aplicación genera automáticamente los encabezados durante el primer ciclo de monitoreo.
+
+Cuando existen registros previos, las nuevas observaciones se incorporan de forma acumulativa.
+
+Este mecanismo permite conservar el historial de predicciones independientemente del ciclo de vida de los contenedores.
+
+### 11.7. Construcción y ejecución
+
+Desde la raíz del proyecto, verificar que se encuentra disponible el archivo `model.joblib`.
+
+Posteriormente, crear el archivo de monitoreo si aún no existe:
+
+```bash
+touch monitoring_log.csv
+```
+
+Construir la imagen Docker:
+
+```bash
+docker compose build
+```
+
+Iniciar los servicios en segundo plano:
+
+```bash
+docker compose up -d
+```
+
+Consultar el estado de los servicios:
+
+```bash
+docker compose ps
+```
+
+Consultar los registros de ejecución:
+
+```bash
+docker compose logs
+```
+
+Verificar el estado de la API:
+
+```bash
+curl http://127.0.0.1:8000/health
+```
+
+La aplicación de monitoreo estará disponible en:
+
+http://localhost:8501
+
+La documentación interactiva de la API estará disponible en:
+
+http://localhost:8000/docs
+
+### 11.8. Administración de los servicios
+
+| Comando | Propósito |
+|---|---|
+| docker compose build | Construir la imagen del proyecto. |
+| docker compose up -d | Crear e iniciar los servicios. |
+| docker compose ps | Consultar el estado de los contenedores. |
+| docker compose logs -f | Consultar los registros en tiempo real. |
+| docker compose stop | Detener los servicios sin eliminar los contenedores. |
+| docker compose start | Iniciar los contenedores existentes. |
+| docker compose restart | Reiniciar los servicios. |
+| docker compose down | Detener y eliminar los contenedores y la red del proyecto. |
+| docker compose up -d --build | Reconstruir la imagen e iniciar los servicios. |
+
+La eliminación de los contenedores mediante `docker compose down` no elimina el archivo de monitoreo almacenado en el equipo anfitrión.
+
+### 11.9. Validación del despliegue
+
+Durante las pruebas de funcionamiento se verificaron los siguientes aspectos:
+
+- Construcción satisfactoria de la imagen Docker.
+- Inicialización de la API y carga del modelo serializado.
+- Funcionamiento del endpoint de verificación de disponibilidad.
+- Comunicación HTTP entre los contenedores.
+- Recuperación de las métricas de validación cruzada.
+- Generación de predicciones por lotes mediante la API.
+- Registro de las predicciones en el archivo de monitoreo.
+- Inicialización del sistema con un archivo de monitoreo vacío.
+- Generación automática de los encabezados del archivo.
+- Recuperación del historial después de recrear los contenedores.
+
+Durante la prueba de inicialización con un archivo vacío se generó un lote de 200 predicciones, obteniendo un archivo CSV de 201 líneas, correspondientes a los registros generados y su encabezado.
+
+Posteriormente, se restauró un historial de 7200 predicciones y se verificó su disponibilidad en la aplicación después de recrear los servicios.
+
+Estos resultados permiten comprobar el funcionamiento integrado de los componentes de inferencia, monitoreo y persistencia.
+
+### 11.10. Limitaciones de la infraestructura
+
+La infraestructura implementada está orientada a la ejecución local y a la demostración funcional del proyecto.
+
+No se incorporan mecanismos de escalamiento automático, balanceo de carga, alta disponibilidad ni despliegue en infraestructura cloud.
+
+El registro de monitoreo utiliza un archivo CSV, por lo que no se encuentra diseñado para gestionar escrituras concurrentes de múltiples instancias de la aplicación.
+
+En futuras versiones podrá evaluarse la incorporación de una base de datos, almacenamiento centralizado de registros, mecanismos de seguridad y herramientas de orquestación de mayor alcance.
+
+
+## 12. Estructura del repositorio
+
+El proyecto mantiene una estructura modular que permite separar las diferentes etapas del ciclo de vida del modelo de Machine Learning, desde la comprensión de los datos hasta su despliegue y monitoreo.
 
 ```text
 PI5_AlvaroGonzalez/
@@ -1507,70 +2076,107 @@ PI5_AlvaroGonzalez/
 │   ├── ft_engineering.py
 │   ├── model_training.py
 │   ├── model_evaluation.py
-│   └── model_monitoring.py
+│   ├── model_monitoring.py
+│   └── model_deploy.py
 │
 ├── Base_de_datos.xlsx
+├── model.joblib
 ├── requirements.txt
+├── Dockerfile
+├── compose.yaml
+├── .dockerignore
 ├── .gitignore
 └── README.md
 ```
 
-### 10.1. Descripción de archivos
+### 12.1. Descripción de archivos
 
 | Archivo | Responsabilidad |
 |---|---|
 | cargar_datos.ipynb | Carga y exploración inicial del conjunto de datos. |
 | comprension_eda.ipynb | Análisis exploratorio y evaluación de la calidad de los datos. |
 | ft_engineering.py | Limpieza, selección de variables y construcción del preprocesador. |
-| model_training.py | Entrenamiento, comparación y selección de modelos. |
+| model_training.py | Entrenamiento, comparación, selección y serialización del modelo. |
 | model_evaluation.py | Evaluación del modelo seleccionado y visualización de resultados. |
-| model_monitoring.py | Generación de predicciones, detección de Data Drift y aplicación de Streamlit. |
+| model_monitoring.py | Consumo de la API de predicción, registro de observaciones, detección de Data Drift y aplicación de Streamlit. |
+| model_deploy.py | Implementación de la API REST, validación de solicitudes y generación de predicciones. |
 | Base_de_datos.xlsx | Conjunto de datos original. |
-| requirements.txt | Dependencias del proyecto. |
-| .gitignore | Exclusión de archivos locales y generados durante la ejecución. |
+| model.joblib | Artefacto serializado que contiene el pipeline entrenado, el nombre del modelo y los resultados de validación cruzada. |
+| requirements.txt | Dependencias y versiones de las bibliotecas utilizadas en el proyecto. |
+| Dockerfile | Instrucciones para la construcción de la imagen Docker. |
+| compose.yaml | Configuración, comunicación y administración de los servicios de inferencia y monitoreo. |
+| .dockerignore | Exclusión de archivos innecesarios del contexto de construcción de Docker. |
+| .gitignore | Exclusión de archivos locales y generados durante la ejecución del proyecto. |
 | README.md | Documentación técnica y funcional del proyecto. |
 
-### 10.2. Archivos generados durante la ejecución
+### 12.2. Archivos generados durante la ejecución
 
-Durante el funcionamiento de la aplicación de
-monitoreo se genera automáticamente el archivo
-`monitoring_log.csv` en la raíz del proyecto.
+Durante las diferentes etapas del proyecto se generan archivos asociados al entrenamiento y monitoreo del modelo.
 
-Este archivo almacena las observaciones y predicciones
-generadas durante los ciclos de monitoreo.
+| Archivo o directorio | Origen | Versionado en Git |
+|---|---|---|
+| model.joblib | Entrenamiento y serialización del modelo. | Sí |
+| monitoring_log.csv | Registro histórico de observaciones y predicciones. | No |
+| .venv/ | Creación del entorno virtual de Python. | No |
+| __pycache__/ | Generación de archivos temporales de Python. | No |
+| .ipynb_checkpoints/ | Generación de checkpoints de Jupyter. | No |
 
-El entorno virtual, los archivos temporales y los
-registros de monitoreo no forman parte del código
-fuente versionado.
+El archivo `model.joblib` se incorpora al repositorio con el objetivo de facilitar el despliegue de la solución sin necesidad de ejecutar nuevamente el proceso de entrenamiento.
 
-### 10.3. Arquitectura modular
+Este artefacto puede regenerarse mediante la ejecución del módulo de entrenamiento.
 
-La separación de responsabilidades entre los
-diferentes archivos facilita:
+El archivo `monitoring_log.csv` almacena las observaciones y predicciones generadas durante los ciclos de monitoreo.
+
+Durante la ejecución local, este archivo se genera automáticamente cuando se registra el primer lote de predicciones.
+
+Durante la ejecución mediante Docker Compose, el archivo debe existir previamente en el equipo anfitrión para establecer el montaje correspondiente.
+
+Su contenido se conserva de forma independiente del ciclo de vida de los contenedores.
+
+El entorno virtual, los archivos temporales y los registros históricos de monitoreo no forman parte de los archivos versionados del repositorio.
+
+### 12.3. Arquitectura modular
+
+La separación de responsabilidades entre los diferentes archivos facilita:
 
 - La reutilización de funciones.
 - El mantenimiento del código.
 - La reproducibilidad de los procesos.
 - La integración entre las etapas del proyecto.
+- La separación de los procesos de entrenamiento, inferencia y monitoreo.
+- El despliegue independiente de los servicios.
+- La persistencia del modelo entrenado y del historial de monitoreo.
 - La incorporación de nuevas funcionalidades.
-- La preparación para el despliegue del modelo.
 
-La estructura se ampliará durante la etapa de
-despliegue para incorporar la API y los elementos
-necesarios para su contenerización.
+La arquitectura final del proyecto se organiza en seis componentes funcionales:
+
+| Componente | Archivos principales |
+|---|---|
+| Comprensión de los datos | cargar_datos.ipynb, comprension_eda.ipynb |
+| Ingeniería de características | ft_engineering.py |
+| Entrenamiento y evaluación | model_training.py, model_evaluation.py |
+| Inferencia | model_deploy.py, model.joblib |
+| Monitoreo | model_monitoring.py |
+| Infraestructura de despliegue | Dockerfile, compose.yaml, .dockerignore |
+
+Esta organización permite ejecutar las diferentes etapas de forma independiente y establecer una comunicación entre los componentes de inferencia y monitoreo mediante una API REST.
+
+La estructura conserva la organización establecida durante los avances anteriores e incorpora los elementos necesarios para el despliegue de la solución mediante Docker.
 
 
-## 11. Tecnologías utilizadas
+## 13. Tecnologías utilizadas
 
-El proyecto se desarrolla utilizando Python y
-bibliotecas especializadas en análisis de datos,
-Machine Learning, estadística y visualización.
+El proyecto se desarrolla utilizando Python y bibliotecas especializadas en análisis de datos, Machine Learning, estadística, visualización, desarrollo de servicios web y despliegue de aplicaciones.
 
-### 11.1. Lenguaje de programación
+La integración de estas tecnologías permite implementar las diferentes etapas del ciclo de vida del modelo predictivo dentro de una arquitectura modular.
+
+### 13.1. Lenguaje de programación
 
 - Python 3.14.5.
 
-### 11.2. Bibliotecas principales
+Python se utiliza como lenguaje principal para la implementación de los procesos de análisis exploratorio, ingeniería de características, entrenamiento, evaluación, inferencia y monitoreo del modelo.
+
+### 13.2. Bibliotecas principales
 
 | Biblioteca | Versión | Aplicación |
 |---|---|---|
@@ -1584,8 +2190,13 @@ Machine Learning, estadística y visualización.
 | Plotly | 7.2.0 | Visualizaciones interactivas del sistema de monitoreo. |
 | Streamlit | 1.68.0 | Desarrollo de la aplicación de monitoreo. |
 | ipykernel | 7.4.0 | Ejecución de notebooks de Jupyter. |
+| Joblib | 1.6.0 | Serialización y deserialización del pipeline entrenado y sus metadatos. |
+| FastAPI | 0.165.2 | Desarrollo de la API REST para la exposición del modelo predictivo. |
+| Uvicorn | 0.55.0 | Servidor ASGI para la ejecución de la API. |
+| Requests | 2.34.2 | Comunicación HTTP entre la aplicación de monitoreo y la API. |
+| Pydantic | 2.14.4 | Validación de datos y definición de esquemas de entrada y salida de la API. |
 
-### 11.3. Herramientas de desarrollo
+### 13.3. Herramientas de desarrollo
 
 - Visual Studio Code.
 - Jupyter Notebooks.
@@ -1593,53 +2204,92 @@ Machine Learning, estadística y visualización.
 - GitHub.
 - Entornos virtuales de Python (venv).
 - Gestor de paquetes pip.
+- Docker Desktop.
+- Docker Compose.
+- Swagger UI.
+- ReDoc.
+- cURL.
 
-### 11.4. Gestión de dependencias
+Estas herramientas permiten desarrollar, documentar, versionar, probar y desplegar los diferentes componentes del proyecto.
 
-Las dependencias directas del proyecto se
-especifican en el archivo `requirements.txt`.
+### 13.4. Gestión de dependencias
 
-Se utilizan versiones explícitas de las bibliotecas
-para reducir las diferencias entre entornos
-de desarrollo y ejecución.
+Las dependencias declaradas explícitamente para el proyecto se especifican en el archivo `requirements.txt`.
 
-La instalación mediante un entorno virtual permite
-aislar las dependencias del proyecto de otros
-proyectos y aplicaciones del sistema.
+Se utilizan versiones explícitas de las bibliotecas para reducir las diferencias entre entornos de desarrollo y ejecución.
 
-### 11.5. Tecnologías previstas para el despliegue
+La instalación mediante un entorno virtual permite aislar las dependencias del proyecto de otros proyectos y aplicaciones del sistema.
 
-Durante la etapa de despliegue se incorporarán:
+Durante la construcción de la imagen Docker se utiliza el mismo archivo `requirements.txt`, permitiendo mantener las versiones declaradas de las bibliotecas tanto en el entorno local como en el entorno contenerizado.
 
-- FastAPI: exposición del modelo mediante una API.
-- Uvicorn: servidor ASGI para la ejecución de la API.
-- Docker: contenerización de la solución.
+Las dependencias transitivas son resueltas automáticamente por el gestor de paquetes pip durante el proceso de instalación.
 
-Estas tecnologías corresponden al cuarto avance
-del proyecto.
+### 13.5. Tecnologías de despliegue y contenerización
+
+Durante el cuarto avance se incorporan tecnologías orientadas a la exposición del modelo predictivo como servicio y a la ejecución reproducible de la solución.
+
+| Tecnología | Responsabilidad |
+|---|---|
+| Joblib | Persistencia del pipeline entrenado y sus metadatos. |
+| FastAPI | Exposición del modelo mediante una API REST. |
+| Pydantic | Validación de datos y definición de esquemas de comunicación. |
+| Uvicorn | Ejecución del servicio de inferencia mediante un servidor ASGI. |
+| Requests | Consumo de los endpoints de la API desde la aplicación de monitoreo. |
+| Docker | Construcción de imágenes y ejecución de aplicaciones en contenedores. |
+| Docker Compose | Administración conjunta de los servicios, configuración de red, dependencias y persistencia. |
+| OpenAPI | Especificación de los endpoints y esquemas de comunicación de la API. |
+| Swagger UI | Documentación interactiva y ejecución de solicitudes de prueba. |
+| ReDoc | Visualización de la documentación técnica de la API. |
+
+La imagen Docker utiliza como base `python:3.14.5-slim`, manteniendo la versión de Python utilizada durante el desarrollo del proyecto.
+
+La integración de estas tecnologías permite separar los procesos de entrenamiento, inferencia y monitoreo, facilitando el mantenimiento, la portabilidad y la reproducibilidad del sistema.
+
+La infraestructura implementada está orientada al despliegue local de la solución y constituye una base para su futura adaptación a entornos de producción.
 
 
-## 12. Instalación y ejecución
+## 14. Instalación y ejecución
 
-### 12.1. Requisitos previos
+El proyecto proporciona dos alternativas de instalación y ejecución:
+
+- Ejecución local mediante Python y un entorno virtual.
+- Ejecución contenerizada mediante Docker Compose.
+
+La ejecución local permite reproducir las diferentes etapas de desarrollo del modelo, mientras que Docker Compose facilita el despliegue integrado de los servicios de inferencia y monitoreo.
+
+### 14.1. Requisitos previos
+
+#### Ejecución local
 
 - Python 3.14.5, versión utilizada durante el desarrollo.
 - Git.
 - pip.
 - Acceso a una terminal.
 
-Para ejecutar los notebooks se recomienda utilizar
-Visual Studio Code con las extensiones de Python
-y Jupyter, o un entorno compatible con notebooks.
+Para ejecutar los notebooks se recomienda utilizar Visual Studio Code con las extensiones de Python y Jupyter, o un entorno compatible con notebooks.
 
-### 12.2. Clonar el repositorio
+#### Ejecución mediante Docker
+
+- Git.
+- Docker Engine o Docker Desktop.
+- Docker Compose V2.
+- Acceso a una terminal.
+- Disponibilidad de los puertos 8000 y 8501.
+
+La ejecución mediante Docker no requiere instalar Python ni las bibliotecas del proyecto directamente en el equipo anfitrión.
+
+### 14.2. Clonar el repositorio
 
 ```bash
 git clone https://github.com/Alvgonz/PI5_AlvaroGonzalez.git
 cd PI5_AlvaroGonzalez
 ```
 
-### 12.3. Crear un entorno virtual
+Todos los comandos posteriores deben ejecutarse desde la raíz del repositorio, salvo que se indique lo contrario.
+
+### 14.3. Crear un entorno virtual
+
+Este paso corresponde únicamente a la ejecución local mediante Python.
 
 ```bash
 python -m venv .venv
@@ -1659,7 +2309,7 @@ source .venv/bin/activate
 .venv\Scripts\Activate.ps1
 ```
 
-### 12.4. Instalar las dependencias
+### 14.4. Instalar las dependencias
 
 Actualizar el gestor de paquetes:
 
@@ -1673,20 +2323,32 @@ Instalar las dependencias del proyecto:
 python -m pip install -r requirements.txt
 ```
 
-### 12.5. Ejecutar el análisis exploratorio
+Verificar la compatibilidad de las dependencias instaladas:
 
-Abrir los siguientes notebooks utilizando un
-entorno compatible con Jupyter:
+```bash
+python -m pip check
+```
+
+El resultado esperado es:
+
+```text
+No broken requirements found.
+```
+
+### 14.5. Ejecutar el análisis exploratorio
+
+Abrir los siguientes notebooks utilizando un entorno compatible con Jupyter:
 
 ```text
 src/cargar_datos.ipynb
 src/comprension_eda.ipynb
 ```
 
-Seleccionar como kernel el intérprete de Python
-correspondiente al entorno virtual del proyecto.
+Seleccionar como kernel el intérprete de Python correspondiente al entorno virtual del proyecto.
 
-### 12.6. Ejecutar la ingeniería de características
+Estos notebooks permiten reproducir los procesos de carga, comprensión, exploración y evaluación de la calidad de los datos.
+
+### 14.6. Ejecutar la ingeniería de características
 
 Desde la raíz del repositorio:
 
@@ -1701,7 +2363,7 @@ Esta ejecución permite comprobar:
 - Variables resultantes de las transformaciones.
 - Cantidad de valores faltantes después del preprocesamiento.
 
-### 12.7. Ejecutar el entrenamiento de modelos
+### 14.7. Ejecutar el entrenamiento de modelos
 
 ```bash
 python -m src.model_training
@@ -1713,9 +2375,23 @@ El script ejecuta:
 - Construcción de los pipelines.
 - Validación cruzada de los modelos candidatos.
 - Comparación de métricas.
-- Selección y entrenamiento del mejor modelo.
+- Selección del modelo con mayor ROC-AUC promedio.
+- Entrenamiento final del modelo seleccionado.
+- Serialización del pipeline entrenado y sus metadatos mediante Joblib.
 
-### 12.8. Ejecutar la evaluación de modelos
+Como resultado, se genera el archivo `model.joblib` en la raíz del proyecto.
+
+Este archivo contiene:
+
+- El pipeline completo de preprocesamiento y clasificación.
+- El nombre del modelo seleccionado.
+- Los resultados de validación cruzada.
+
+El repositorio incluye una versión previamente entrenada del modelo, por lo que este paso no es obligatorio para ejecutar los servicios de inferencia y monitoreo.
+
+La ejecución del módulo de entrenamiento permite regenerar el artefacto cuando sea necesario.
+
+### 14.8. Ejecutar la evaluación de modelos
 
 ```bash
 python -m src.model_evaluation
@@ -1730,42 +2406,82 @@ El script presenta:
 - Matriz de confusión.
 - Curva ROC.
 
-### 12.9. Ejecutar la aplicación de monitoreo
+La ejecución de este módulo permite reproducir el proceso de evaluación desarrollado durante el segundo avance.
+
+### 14.9. Ejecutar la API de predicción
+
+Verificar que el archivo `model.joblib` se encuentra disponible en la raíz del proyecto.
+
+Con el entorno virtual activado, ejecutar:
+
+```bash
+python -m uvicorn src.model_deploy:app --host 127.0.0.1 --port 8000
+```
+
+Durante la inicialización, la API carga el pipeline entrenado y sus metadatos en memoria.
+
+Una vez iniciado el servicio, se encuentran disponibles los siguientes recursos:
+
+| Recurso | Dirección |
+|---|---|
+| API | http://localhost:8000 |
+| Estado del servicio | http://localhost:8000/health |
+| Información del modelo | http://localhost:8000/model/info |
+| Métricas del modelo | http://localhost:8000/model/metrics |
+| Swagger UI | http://localhost:8000/docs |
+| ReDoc | http://localhost:8000/redoc |
+| Especificación OpenAPI | http://localhost:8000/openapi.json |
+
+Para verificar el estado del servicio desde una terminal:
+
+```bash
+curl http://127.0.0.1:8000/health
+```
+
+El resultado esperado es:
+
+```json
+{
+  "status": "ok",
+  "model_loaded": true
+}
+```
+
+Las solicitudes de predicción pueden realizarse mediante la documentación interactiva de Swagger UI utilizando el endpoint `POST /predict`.
+
+### 14.10. Ejecutar la aplicación de monitoreo
+
+Mantener la API en ejecución y abrir una segunda terminal.
+
+Activar el entorno virtual correspondiente al proyecto y ejecutar:
 
 ```bash
 python -m streamlit run src/model_monitoring.py
 ```
 
-Una vez iniciada la aplicación, acceder desde
-el navegador a:
+Una vez iniciada la aplicación, acceder desde el navegador a:
 
 http://localhost:8501
+
+La aplicación utiliza de forma predeterminada la dirección `http://127.0.0.1:8000` para comunicarse con la API de predicción.
 
 Para iniciar el monitoreo:
 
 1. Seleccionar el tamaño de muestra.
 2. Seleccionar un escenario de simulación.
-3. Generar manualmente un lote de predicciones
-   o activar el monitoreo automático.
+3. Generar manualmente un lote de predicciones o activar el monitoreo automático.
 4. Consultar las métricas y alertas de Data Drift.
 5. Analizar las distribuciones y su evolución temporal.
 
-### 12.10. Reiniciar el historial de monitoreo
+Las predicciones se generan mediante solicitudes HTTP a la API y se almacenan en el archivo `monitoring_log.csv`.
 
-El historial de monitoreo se almacena en el archivo
-`monitoring_log.csv`.
+La aplicación de monitoreo no requiere ejecutar nuevamente el entrenamiento del modelo.
 
-Para iniciar una nueva simulación sin registros
-anteriores, detener la aplicación y eliminar
-manualmente este archivo.
+### 14.11. Finalizar la ejecución local
 
-Al generar un nuevo lote de predicciones, el
-archivo se creará nuevamente de forma automática.
+Para detener la aplicación de Streamlit, utilizar `Ctrl+C` desde la terminal correspondiente.
 
-### 12.11. Finalizar la ejecución
-
-Para detener la aplicación de Streamlit, utilizar
-Ctrl+C desde la terminal.
+Para detener la API, utilizar `Ctrl+C` desde la terminal donde se encuentra ejecutándose Uvicorn.
 
 Para desactivar el entorno virtual:
 
@@ -1773,19 +2489,223 @@ Para desactivar el entorno virtual:
 deactivate
 ```
 
+Los registros históricos de monitoreo permanecen almacenados en el archivo `monitoring_log.csv`.
 
-## 13. Estrategia de versionamiento
+### 14.12. Ejecutar el proyecto mediante Docker Compose
 
-El desarrollo del proyecto se gestiona mediante
-Git y GitHub, utilizando una estrategia basada
-en ramas de desarrollo, certificación y publicación
-de versiones.
+Esta alternativa permite desplegar conjuntamente la API de predicción y la aplicación de monitoreo sin necesidad de crear un entorno virtual ni instalar manualmente las dependencias de Python.
 
-Esta metodología permite mantener la trazabilidad
-de los cambios realizados durante las diferentes
-etapas del ciclo de vida del modelo.
+#### 14.12.1. Verificar la instalación de Docker
 
-### 13.1. Estrategia de ramas
+```bash
+docker --version
+docker compose version
+```
+
+Verificar que Docker se encuentra en ejecución antes de continuar.
+
+#### 14.12.2. Preparar los archivos necesarios
+
+Verificar que los siguientes archivos se encuentran disponibles en la raíz del repositorio:
+
+```text
+Base_de_datos.xlsx
+model.joblib
+requirements.txt
+Dockerfile
+compose.yaml
+.dockerignore
+```
+
+Crear el archivo de monitoreo si aún no existe.
+
+**macOS y Linux:**
+
+```bash
+touch monitoring_log.csv
+```
+
+**Windows - PowerShell:**
+
+```powershell
+if (-not (Test-Path monitoring_log.csv)) {
+    New-Item -ItemType File -Path monitoring_log.csv
+}
+```
+
+La creación previa del archivo es necesaria para establecer el bind mount definido en Docker Compose.
+
+Si el archivo ya existe, debe conservarse para mantener el historial de monitoreo.
+
+#### 14.12.3. Construir la imagen e iniciar los servicios
+
+```bash
+docker compose up -d --build
+```
+
+Este comando realiza las siguientes operaciones:
+
+- Construcción de la imagen Docker del proyecto.
+- Instalación de las dependencias especificadas en requirements.txt.
+- Creación de la red interna de Docker Compose.
+- Creación e inicialización del contenedor de la API.
+- Verificación de disponibilidad de la API.
+- Inicialización del contenedor de monitoreo.
+- Montaje del archivo de persistencia del historial.
+
+#### 14.12.4. Verificar el estado de los servicios
+
+```bash
+docker compose ps
+```
+
+Se espera que los siguientes contenedores se encuentren en ejecución:
+
+| Contenedor | Estado esperado |
+|---|---|
+| pi5-api | En ejecución y healthy. |
+| pi5-monitoring | En ejecución. |
+
+Verificar adicionalmente el estado de la API:
+
+```bash
+curl http://127.0.0.1:8000/health
+```
+
+Consultar los registros de ejecución cuando sea necesario:
+
+```bash
+docker compose logs -f
+```
+
+Para salir de la visualización de los registros, utilizar `Ctrl+C`. Esta operación no detiene los contenedores.
+
+#### 14.12.5. Acceder a los servicios
+
+| Servicio | Dirección |
+|---|---|
+| API de predicción | http://localhost:8000 |
+| Documentación interactiva | http://localhost:8000/docs |
+| Aplicación de monitoreo | http://localhost:8501 |
+
+La aplicación de monitoreo se comunica internamente con la API mediante la dirección `http://api:8000`.
+
+No es necesario configurar manualmente esta dirección, debido a que se establece mediante la variable de entorno `API_URL` en el archivo `compose.yaml`.
+
+#### 14.12.6. Verificar el funcionamiento integrado
+
+Una vez iniciados ambos servicios:
+
+1. Acceder al endpoint `/health` y verificar que el modelo se encuentra cargado.
+2. Acceder a la documentación interactiva de la API.
+3. Abrir la aplicación de monitoreo.
+4. Seleccionar un escenario de simulación sin Data Drift.
+5. Generar un lote de predicciones.
+6. Verificar la incorporación de los registros al historial de monitoreo.
+7. Seleccionar un escenario con Data Drift y generar nuevos lotes.
+8. Consultar las métricas, distribuciones y visualizaciones temporales.
+
+La generación satisfactoria de predicciones desde la aplicación de monitoreo permite verificar la comunicación entre ambos servicios.
+
+Los resultados de las pruebas estadísticas pueden variar dependiendo de las observaciones seleccionadas y del historial acumulado.
+
+### 14.13. Reiniciar el historial de monitoreo
+
+El historial de monitoreo se almacena en el archivo `monitoring_log.csv`, ubicado en la raíz del proyecto.
+
+El reinicio del historial elimina los registros acumulados, pero no modifica el conjunto de datos original ni el modelo entrenado.
+
+Se recomienda realizar una copia de seguridad del archivo antes de eliminar su contenido.
+
+#### Ejecución local
+
+Detener la aplicación de Streamlit y eliminar manualmente el archivo `monitoring_log.csv`.
+
+Al generar un nuevo lote de predicciones, el archivo se creará nuevamente de forma automática.
+
+#### Ejecución mediante Docker Compose
+
+Detener y eliminar los contenedores:
+
+```bash
+docker compose down
+```
+
+Vaciar el archivo de monitoreo conservando su existencia.
+
+**macOS y Linux:**
+
+```bash
+: > monitoring_log.csv
+```
+
+**Windows - PowerShell:**
+
+```powershell
+Clear-Content monitoring_log.csv
+```
+
+Iniciar nuevamente los servicios:
+
+```bash
+docker compose up -d
+```
+
+La aplicación detectará que el archivo se encuentra vacío y generará automáticamente los encabezados cuando se registre el primer lote de predicciones.
+
+### 14.14. Detener y administrar los servicios contenerizados
+
+Para detener los servicios sin eliminar los contenedores:
+
+```bash
+docker compose stop
+```
+
+Para iniciar nuevamente los contenedores existentes:
+
+```bash
+docker compose start
+```
+
+Para detener y eliminar los contenedores y la red del proyecto:
+
+```bash
+docker compose down
+```
+
+Para reconstruir la imagen después de realizar modificaciones en el código fuente o las dependencias:
+
+```bash
+docker compose up -d --build
+```
+
+El archivo `monitoring_log.csv` permanece almacenado en el equipo anfitrión, por lo que su contenido se conserva después de detener, eliminar o recrear los contenedores.
+
+### 14.15. Alternativa de ejecución recomendada
+
+Para reproducir los procesos de análisis exploratorio, ingeniería de características, entrenamiento y evaluación, se recomienda utilizar la ejecución local mediante Python.
+
+Para desplegar y evaluar el funcionamiento integrado de la solución, se recomienda utilizar Docker Compose.
+
+Una vez clonado el repositorio, el despliegue puede realizarse mediante los siguientes comandos en macOS o Linux:
+
+```bash
+touch monitoring_log.csv
+docker compose up -d --build
+```
+
+En Windows, el archivo de monitoreo puede prepararse mediante las instrucciones de PowerShell descritas anteriormente.
+
+Esta alternativa permite ejecutar la solución utilizando el modelo previamente entrenado, reduciendo las operaciones necesarias para la puesta en funcionamiento de los servicios de inferencia y monitoreo.
+
+
+## 15. Estrategia de versionamiento
+
+El desarrollo del proyecto se gestiona mediante Git y GitHub, utilizando una estrategia basada en ramas de desarrollo, certificación y publicación de versiones.
+
+Esta metodología permite mantener la trazabilidad de los cambios realizados durante las diferentes etapas del ciclo de vida del modelo, desde la comprensión de los datos hasta su despliegue y monitoreo.
+
+### 15.1. Estrategia de ramas
 
 | Rama | Responsabilidad |
 |---|---|
@@ -1793,44 +2713,48 @@ etapas del ciclo de vida del modelo.
 | certification | Integración y validación de los avances desarrollados. |
 | main | Consolidación de las versiones certificadas del proyecto. |
 
-Las nuevas funcionalidades se implementan
-inicialmente en la rama developer.
+Las nuevas funcionalidades se implementan inicialmente en la rama `developer`.
 
-Una vez completado y validado un avance, los
-cambios se integran en la rama certification.
+Una vez completado y validado un avance, los cambios se integran en la rama `certification`.
 
-Posteriormente, los cambios certificados se
-incorporan a la rama main mediante Pull Requests.
+Posteriormente, los cambios certificados se incorporan a la rama `main` mediante Pull Requests.
 
-### 13.2. Flujo de trabajo
+Esta separación permite mantener una versión estable del proyecto mientras se desarrollan y validan nuevas funcionalidades.
 
-El flujo de trabajo utilizado durante el
-desarrollo del proyecto es:
+### 15.2. Flujo de trabajo
 
-1. Desarrollo de funcionalidades en developer.
+El flujo de trabajo utilizado durante el desarrollo del proyecto es:
+
+1. Desarrollo de funcionalidades en la rama developer.
 2. Validación funcional de los cambios.
 3. Registro de cambios mediante commits.
 4. Creación de etiquetas de versionamiento.
-5. Integración de developer en certification.
-6. Integración de certification en main.
-7. Creación de la etiqueta de versión certificada.
+5. Integración de developer en certification mediante Pull Requests.
+6. Validación de los cambios en certification.
+7. Integración de certification en main mediante Pull Requests.
+8. Creación de la etiqueta correspondiente a la versión certificada.
 
-### 13.3. Convención de versionamiento
+La utilización de este flujo de trabajo permite identificar los cambios incorporados durante cada avance y mantener un historial del desarrollo del proyecto.
 
-Se utiliza una nomenclatura de versiones basada
-en tres componentes:
+### 15.3. Convención de versionamiento
 
+Se utiliza una nomenclatura de versiones basada en tres componentes:
+
+```text
 VMAJOR.MINOR.PATCH
+```
 
 - MAJOR: versión principal del proyecto.
 - MINOR: incorporación de nuevas funcionalidades.
 - PATCH: certificación o ajustes de una versión.
 
-Esta convención se adapta a las etapas de
-desarrollo y certificación establecidas para
-el proyecto integrador.
+Esta convención se adapta a las etapas de desarrollo y certificación establecidas para el proyecto integrador.
 
-### 13.4. Historial de versiones
+Las versiones correspondientes al desarrollo de nuevas funcionalidades se identifican mediante etiquetas terminadas en `.0`, mientras que las versiones certificadas de los avances se identifican mediante etiquetas terminadas en `.1`.
+
+Las etiquetas se utilizan para identificar estados específicos del repositorio y facilitar la recuperación del código correspondiente a cada avance.
+
+### 15.4. Historial de versiones
 
 | Versión | Descripción | Estado |
 |---|---|---|
@@ -1841,81 +2765,99 @@ el proyecto integrador.
 | V1.2.1 | Segundo avance certificado. | Certificado |
 | V1.3.0 | Implementación del sistema de monitoreo y documentación. | Completado |
 | V1.3.1 | Tercer avance certificado. | Certificado |
-| V1.4.0 | Implementación de la API y contenerización. | Planificado |
-| V1.4.1 | Cuarto avance certificado. | Planificado |
+| V1.4.0 | Serialización del modelo, implementación de la API REST, integración con el sistema de monitoreo y contenerización mediante Docker. | Implementado, pendiente de publicación |
+| V1.4.1 | Cuarto avance y versión final certificada del proyecto integrador. | Pendiente de certificación |
 
-### 13.5. Trazabilidad y reproducibilidad
+La versión V1.4.0 incorpora los componentes necesarios para el despliegue integrado de la solución, completando las funcionalidades establecidas para el cuarto avance.
 
-La utilización de commits, ramas y etiquetas
-permite identificar el estado del código fuente
-correspondiente a cada etapa del proyecto.
+La versión V1.4.1 corresponderá a la consolidación y certificación final del proyecto integrador.
+
+### 15.5. Trazabilidad y reproducibilidad
+
+La utilización de commits, ramas y etiquetas permite identificar el estado del código fuente correspondiente a cada etapa del proyecto.
 
 La reproducibilidad se complementa mediante:
 
-- Definición explícita de dependencias.
+- Definición explícita de las versiones de las dependencias.
 - Utilización de entornos virtuales.
 - Configuración de semillas aleatorias.
-- Implementación de pipelines de preprocesamiento
-  y entrenamiento.
-- Documentación de los procedimientos de ejecución.
-- Validación de la instalación en un entorno limpio.
+- Implementación de pipelines de preprocesamiento y entrenamiento.
+- Validación cruzada estratificada.
+- Serialización del pipeline entrenado y sus metadatos.
+- Versionamiento del artefacto del modelo.
+- Definición de la infraestructura mediante Dockerfile y Docker Compose.
+- Documentación de los procedimientos de instalación y ejecución.
+- Validación de la instalación en entornos independientes.
 
-La instalación de las dependencias fue validada
-en un entorno virtual independiente utilizando
-Python 3.14.5 sobre macOS con arquitectura ARM64.
+La instalación de las dependencias fue validada en un entorno virtual independiente utilizando Python 3.14.5 sobre macOS con arquitectura ARM64.
 
-La comprobación mediante pip check no identificó
-conflictos entre las dependencias instaladas.
+La comprobación mediante `pip check` no identificó conflictos entre las dependencias instaladas.
 
-Adicionalmente, se verificó la ejecución de la
-aplicación de monitoreo utilizando dicho entorno.
+Adicionalmente, se verificó la ejecución local de los servicios de inferencia y monitoreo, así como su funcionamiento integrado mediante Docker Compose.
 
-### 13.6. Repositorio
+La utilización de una imagen Docker permite reducir las diferencias entre los entornos de desarrollo y despliegue, manteniendo una configuración común para ambos servicios.
 
-El código fuente y la documentación del proyecto
-se encuentran disponibles en:
+El historial de monitoreo se conserva de forma independiente del código fuente, del artefacto del modelo y de la imagen Docker.
+
+### 15.6. Versionamiento de los componentes de despliegue
+
+Durante el cuarto avance se incorpora el versionamiento de los componentes asociados al despliegue del modelo.
+
+| Componente | Identificador |
+|---|---|
+| Versión de desarrollo del proyecto | V1.4.0 |
+| Versión de la API | 1.4.0 |
+| Imagen Docker | pi5-credit-model:1.4.0 |
+| Artefacto del modelo | model.joblib |
+
+La versión de la API se encuentra definida en la configuración de FastAPI y puede consultarse mediante su documentación interactiva.
+
+La imagen Docker utiliza una etiqueta explícita que permite identificar la versión correspondiente al cuarto avance.
+
+El archivo `model.joblib` se mantiene asociado a la versión del repositorio en la que se incorpora, permitiendo recuperar el pipeline entrenado y sus metadatos junto con el código fuente correspondiente.
+
+La certificación del cuarto avance mediante la etiqueta V1.4.1 identifica el estado validado del repositorio y no implica necesariamente una modificación de la versión funcional de la API o de la imagen Docker.
+
+En la versión actual no se utiliza un registro especializado de modelos ni un registro remoto de imágenes Docker.
+
+El versionamiento del código fuente y del artefacto del modelo se gestiona mediante Git, mientras que la imagen Docker se construye localmente a partir de los archivos de configuración incluidos en el repositorio.
+
+### 15.7. Repositorio
+
+El código fuente y la documentación del proyecto se encuentran disponibles en:
 
 https://github.com/Alvgonz/PI5_AlvaroGonzalez
 
+El repositorio centraliza los archivos correspondientes a las diferentes etapas del proyecto, las configuraciones de despliegue y el historial de versiones desarrolladas durante el proyecto integrador.
 
-## 14. Conclusiones y recomendaciones
 
-### 14.1. Comprensión de los datos
+## 16. Conclusiones y recomendaciones
 
-El análisis exploratorio permitió identificar
-problemas de calidad, valores atípicos, relaciones
-entre variables y un desbalance significativo
-en la variable objetivo.
+### 16.1. Comprensión de los datos
 
-Se identificaron variables relacionadas con el
-comportamiento de pago de los clientes, así como
-variables que podrían introducir redundancia
-o riesgos de fuga de información.
+El análisis exploratorio permitió identificar problemas de calidad, valores atípicos, relaciones entre variables y un desbalance significativo en la variable objetivo.
 
-Estos hallazgos permitieron establecer los
-criterios utilizados durante la etapa de
-ingeniería de características.
+Se identificaron variables relacionadas con el comportamiento de pago de los clientes, así como variables que podrían introducir redundancia o riesgos de fuga de información.
 
-### 14.2. Ingeniería de características
+Estos hallazgos permitieron establecer los criterios utilizados durante la etapa de ingeniería de características.
 
-Se implementó un proceso reproducible de
-limpieza, selección y transformación de datos
-mediante Scikit-learn.
+El análisis también permitió comprender la importancia de evaluar la calidad, disponibilidad y significado de las variables antes de incorporarlas a un modelo predictivo.
 
-La integración del preprocesamiento dentro
-de los pipelines de entrenamiento facilita
-la reutilización de las transformaciones
-durante las etapas de evaluación, monitoreo
-y posterior despliegue.
+### 16.2. Ingeniería de características
 
-### 14.3. Rendimiento del modelo
+Se implementó un proceso reproducible de limpieza, selección y transformación de datos mediante Scikit-learn.
 
-Se evaluaron cinco algoritmos de clasificación
-supervisada mediante validación cruzada
-estratificada de diez folds.
+La integración del preprocesamiento dentro de los pipelines de entrenamiento permite aplicar las mismas transformaciones durante las etapas de entrenamiento, evaluación e inferencia.
 
-Gradient Boosting fue seleccionado como el
-modelo con mayor ROC-AUC promedio.
+Esta estrategia reduce el riesgo de inconsistencias entre los datos utilizados durante el desarrollo del modelo y las nuevas observaciones recibidas durante su ejecución.
+
+La serialización del pipeline completo permite conservar tanto las transformaciones ajustadas durante el entrenamiento como el modelo de clasificación seleccionado.
+
+### 16.3. Rendimiento del modelo
+
+Se evaluaron cinco algoritmos de clasificación supervisada mediante validación cruzada estratificada de diez folds.
+
+Gradient Boosting fue seleccionado como el modelo con mayor ROC-AUC promedio.
 
 | Indicador | Resultado |
 |---|---:|
@@ -1926,62 +2868,58 @@ modelo con mayor ROC-AUC promedio.
 | Recall de prueba | 4.00 % |
 | F1-Score de prueba | 7.27 % |
 
-Los resultados evidencian una capacidad
-moderada de discriminación entre las clases.
+Las métricas Precision, Recall y F1-Score se calcularon considerando como clase de interés a los clientes que no realizan sus pagos a tiempo, correspondientes a la clase 0 de la variable objetivo.
 
-Sin embargo, el elevado desbalance de la
-variable objetivo y el bajo Recall limitan
-la capacidad del modelo para identificar
-clientes que no realizan sus pagos a tiempo.
+Los resultados evidencian una capacidad moderada de discriminación entre las clases.
 
-El modelo constituye una línea base para
-futuras iteraciones y no debe utilizarse
-como mecanismo autónomo de aprobación
-o rechazo de créditos.
+Sin embargo, el elevado desbalance de la variable objetivo limita la utilidad del Accuracy como indicador principal del rendimiento predictivo.
 
-### 14.4. Sistema de monitoreo
+El Recall obtenido indica que el modelo identifica únicamente el 4 % de los casos reales de incumplimiento en el conjunto de prueba, utilizando el umbral de clasificación empleado durante la evaluación.
 
-Se implementó un sistema de monitoreo que
-permite identificar cambios en las distribuciones
-de las variables predictoras mediante cuatro
-métodos estadísticos:
+Por otra parte, la Precision indica que el 40 % de los clientes clasificados como casos de incumplimiento corresponden efectivamente a dicha clase.
+
+Desde la perspectiva del negocio, estos resultados evidencian la necesidad de mejorar la capacidad de identificación de clientes con riesgo de incumplimiento antes de incorporar el modelo a procesos reales de decisión crediticia.
+
+El modelo constituye una línea base para futuras iteraciones y no debe utilizarse como mecanismo autónomo de aprobación o rechazo de créditos.
+
+### 16.4. Sistema de monitoreo
+
+Se implementó un sistema de monitoreo que permite identificar cambios en las distribuciones de las variables predictoras mediante cuatro métodos estadísticos:
 
 - Kolmogorov-Smirnov.
 - Population Stability Index.
 - Jensen-Shannon Divergence.
 - Chi-cuadrado.
 
-El sistema permite analizar individualmente
-las variables, clasificar la severidad de
-los cambios y evaluar su comportamiento
-a lo largo del tiempo.
+El sistema permite analizar individualmente las variables, clasificar la severidad de los cambios y evaluar su comportamiento a lo largo del tiempo.
 
-La incorporación de escenarios de simulación
-permite evaluar el comportamiento del sistema
-ante diferentes intensidades de cambio
-en las distribuciones.
+La incorporación de escenarios de simulación permite evaluar el comportamiento del sistema ante diferentes intensidades de cambio en las distribuciones.
 
-### 14.5. Aplicación interactiva
+La implementación de un historial persistente permite conservar las observaciones y predicciones generadas durante los diferentes ciclos de monitoreo.
 
-La aplicación desarrollada mediante Streamlit
-integra los procesos de generación de predicciones,
-registro de observaciones, detección estadística
-y visualización de resultados.
+La detección de Data Drift constituye un mecanismo de alerta temprana que permite identificar cambios potencialmente relevantes en las características de la población evaluada.
 
-La aplicación permite identificar tendencias,
-cambios abruptos y drift significativo persistente,
-facilitando la interpretación de los cambios
-observados en las poblaciones monitoreadas.
+Sin embargo, la presencia de Data Drift no implica necesariamente una disminución del rendimiento predictivo del modelo.
 
-El sistema proporciona alertas y recomendaciones
-orientadas a la investigación de cambios en
-los datos y a la evaluación del modelo.
+Para determinar si los cambios observados afectan efectivamente su capacidad predictiva, será necesario disponer de los resultados reales de pago de los clientes y evaluar nuevamente las métricas correspondientes.
 
-### 14.6. Prácticas de MLOps
+### 16.5. Aplicación interactiva
 
-Durante el desarrollo del proyecto se incorporaron
-prácticas orientadas a mejorar la reproducibilidad,
-trazabilidad y mantenibilidad de la solución.
+La aplicación desarrollada mediante Streamlit integra los procesos de generación de solicitudes de predicción, registro de observaciones, detección estadística y visualización de resultados.
+
+La generación de predicciones se realiza mediante solicitudes HTTP al servicio de inferencia desarrollado con FastAPI.
+
+Esta separación permite ejecutar la aplicación de monitoreo sin necesidad de entrenar nuevamente el modelo.
+
+La aplicación permite identificar tendencias, cambios abruptos y drift significativo persistente, facilitando la interpretación de los cambios observados en las poblaciones monitoreadas.
+
+El sistema proporciona alertas y recomendaciones orientadas a la investigación de cambios en los datos y a la evaluación del modelo.
+
+La generación manual y automática de lotes permite simular un flujo periódico de observaciones y evaluar el comportamiento del sistema a lo largo del tiempo.
+
+### 16.6. Despliegue del modelo y prácticas de MLOps
+
+Durante el desarrollo del proyecto se incorporaron prácticas orientadas a mejorar la reproducibilidad, trazabilidad, mantenibilidad y portabilidad de la solución.
 
 Entre ellas se destacan:
 
@@ -1992,38 +2930,108 @@ Entre ellas se destacan:
 - Estrategia de ramas y certificación.
 - Gestión explícita de dependencias.
 - Validación en un entorno virtual independiente.
+- Serialización del pipeline entrenado mediante Joblib.
+- Exposición del modelo mediante una API REST.
+- Validación de solicitudes mediante Pydantic.
+- Documentación automática de la API mediante OpenAPI.
+- Separación de los servicios de inferencia y monitoreo.
+- Contenerización de la solución mediante Docker.
+- Administración de servicios mediante Docker Compose.
+- Verificación de disponibilidad de la API mediante Health Checks.
 - Generación periódica de predicciones.
 - Monitoreo estadístico de los datos.
+- Persistencia del historial de monitoreo mediante un bind mount.
 - Documentación técnica y funcional.
 
-### 14.7. Recomendaciones
+La implementación de la API permite consumir el modelo predictivo de forma independiente del proceso de entrenamiento y de la interfaz de monitoreo.
 
-Para futuras iteraciones del proyecto se
-recomienda:
+La utilización de Docker permite empaquetar el código fuente, el modelo entrenado y las dependencias necesarias dentro de una imagen reutilizable.
 
-- Evaluar técnicas de balanceo de clases.
-- Optimizar los hiperparámetros del modelo.
-- Ajustar el umbral de clasificación según
-  los objetivos y costos del negocio.
+Docker Compose facilita la ejecución coordinada de los servicios, estableciendo sus dependencias, comunicación interna y mecanismos de persistencia.
+
+Las pruebas funcionales realizadas permitieron verificar la generación de predicciones, la comunicación entre servicios, la inicialización con un historial vacío, la recuperación ante interrupciones de la API y la conservación de los registros después de recrear los contenedores.
+
+Estas prácticas permiten establecer una base funcional de MLOps para el desarrollo de futuras versiones del sistema.
+
+La infraestructura implementada corresponde a un entorno de demostración y validación local, por lo que no constituye una infraestructura de producción completamente automatizada.
+
+### 16.7. Recomendaciones
+
+#### 16.7.1. Mejoras del modelo predictivo
+
+Para futuras iteraciones del modelo se recomienda:
+
+- Evaluar técnicas de balanceo de clases y ponderación de observaciones.
+- Optimizar los hiperparámetros de los modelos candidatos.
+- Ajustar el umbral de clasificación según los objetivos y costos del negocio.
 - Incorporar métricas adicionales como PR-AUC.
 - Evaluar la calibración de las probabilidades.
-- Validar el rendimiento sobre periodos
-  temporales independientes.
-- Incorporar datos reales de producción
-  al sistema de monitoreo.
-- Monitorear el rendimiento predictivo cuando
-  se disponga de los resultados reales de pago.
+- Validar el rendimiento sobre periodos temporales independientes.
+- Evaluar la incorporación de nuevas variables disponibles al momento de realizar la predicción.
+- Analizar la estabilidad del rendimiento entre diferentes segmentos de clientes.
+
+Estas mejoras deben orientarse principalmente a incrementar la capacidad de identificación de clientes con riesgo de incumplimiento, manteniendo un equilibrio adecuado entre falsos positivos y falsos negativos.
+
+#### 16.7.2. Recomendaciones para el negocio
+
+Antes de incorporar el modelo a un proceso real de evaluación crediticia, se recomienda:
+
+- Definir los costos asociados a los errores de clasificación.
+- Establecer criterios de aceptación del rendimiento predictivo.
+- Evaluar el impacto económico de diferentes umbrales de clasificación.
+- Analizar posibles sesgos y diferencias de rendimiento entre segmentos de clientes.
+- Utilizar las predicciones como herramienta de apoyo a la evaluación crediticia y no como mecanismo autónomo de decisión.
+- Establecer mecanismos de revisión humana para los casos que requieran una evaluación adicional.
+
+La selección del modelo y del umbral de clasificación debe considerar tanto el rendimiento estadístico como las consecuencias económicas y operativas de las decisiones.
+
+#### 16.7.3. Mejoras del sistema de monitoreo
+
+Para evolucionar el sistema de monitoreo se recomienda:
+
+- Incorporar datos reales de producción.
+- Monitorear el rendimiento predictivo cuando se disponga de los resultados reales de pago.
 - Evaluar mecanismos de detección de Concept Drift.
-- Definir criterios de reentrenamiento y
-  validación de nuevas versiones del modelo.
+- Incorporar indicadores de calidad y disponibilidad de los datos.
+- Monitorear la distribución de las probabilidades generadas por el modelo.
+- Establecer criterios de investigación ante alertas persistentes.
+- Definir criterios de reentrenamiento y validación de nuevas versiones del modelo.
 
-### 14.8. Próxima etapa
+Las alertas de Data Drift deben utilizarse como punto de partida para investigar los cambios observados y no como criterio único para activar automáticamente un proceso de reentrenamiento.
 
-La siguiente etapa del proyecto contempla
-la exposición del modelo mediante una API
-desarrollada con FastAPI y la contenerización
-de la solución utilizando Docker.
+#### 16.7.4. Mejoras de infraestructura y MLOps
 
-Esta etapa permitirá completar el ciclo
-de desarrollo, evaluación, monitoreo y
-despliegue del modelo de Machine Learning.
+Para una futura adaptación a entornos de producción se recomienda:
+
+- Incorporar mecanismos de autenticación y autorización en la API.
+- Implementar comunicación segura mediante HTTPS.
+- Establecer mecanismos de protección de los datos personales y financieros.
+- Sustituir el almacenamiento mediante CSV por una base de datos.
+- Incorporar un registro especializado de modelos y artefactos.
+- Implementar pruebas automatizadas.
+- Incorporar pipelines de integración y despliegue continuo mediante CI/CD.
+- Implementar mecanismos centralizados de registro de eventos y observabilidad.
+- Monitorear indicadores operativos como latencia, disponibilidad y tasas de error.
+- Evaluar estrategias de escalabilidad y alta disponibilidad.
+- Establecer mecanismos de respaldo y recuperación de versiones del modelo.
+- Definir procedimientos de validación y aprobación antes de desplegar modelos reentrenados.
+
+Estas recomendaciones permitirían evolucionar la solución desde un entorno de demostración local hacia una infraestructura con mayores capacidades operativas, de seguridad y mantenimiento.
+
+### 16.8. Conclusión general
+
+El desarrollo del proyecto integrador permitió implementar una solución que abarca las principales etapas del ciclo de vida de un modelo de Machine Learning aplicado a la predicción del comportamiento de pago de clientes.
+
+A partir del conjunto de datos original, se desarrollaron procesos de comprensión de los datos, ingeniería de características, entrenamiento, evaluación, monitoreo y despliegue del modelo predictivo.
+
+Desde la perspectiva analítica, los resultados permitieron identificar las limitaciones asociadas al desbalance de clases y establecer una línea base para futuras mejoras del rendimiento predictivo.
+
+Desde la perspectiva tecnológica, se logró transformar el modelo desarrollado durante la etapa experimental en un servicio de inferencia accesible mediante una API REST, integrado con una aplicación interactiva de monitoreo y desplegable mediante Docker Compose.
+
+La separación de responsabilidades, el control de versiones, la serialización del pipeline, la gestión de dependencias y la contenerización contribuyen a mejorar la reproducibilidad y mantenibilidad de la solución.
+
+El sistema de monitoreo proporciona herramientas para identificar cambios en las distribuciones de las variables predictoras y establecer mecanismos de alerta temprana ante posibles modificaciones en las características de la población evaluada.
+
+Si bien el modelo presenta limitaciones que impiden recomendar su utilización autónoma en procesos reales de decisión crediticia, la arquitectura implementada permite incorporar futuras versiones del modelo sin necesidad de rediseñar completamente los servicios de inferencia y monitoreo, siempre que se mantenga la compatibilidad de sus interfaces.
+
+El proyecto cumple el alcance funcional de los cuatro avances y constituye una base para continuar desarrollando soluciones de Machine Learning orientadas a la evaluación del riesgo crediticio, incorporando prácticas de MLOps y criterios de mejora continua.
